@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import re
+from decimal import ROUND_HALF_UP, Decimal
 
 ANSWER_TOKEN = "ANSWER"
 MAX_LISTED = 20  # 답변 문장에 나열할 최대 행 수
@@ -19,6 +20,25 @@ MAX_LISTED = 20  # 답변 문장에 나열할 최대 행 수
 _ANSWER_LINE = re.compile(rf"^\s*{ANSWER_TOKEN}\s*:\s*(.+?)\s*$", flags=re.M)
 _PLACEHOLDER = re.compile(r"\{(\w+)\}")
 _REPEAT = re.compile(r"\[\[(.+?)\]\]", flags=re.S)
+
+
+LABELS_TOKEN = "LABELS"
+_LABELS_LINE = re.compile(rf"^\s*{LABELS_TOKEN}\s*:\s*(.+?)\s*$", flags=re.M)
+
+
+def split_labels(text: str) -> tuple[str, dict[str, str]]:
+    """응답에서 'LABELS: col=한국어 이름; col2=...' 줄을 떼어 낸다. (나머지 텍스트, {열: 이름})
+    표 머리글에만 쓰는 이름이라 짧은 것만 받고, 이상한 값은 버린다."""
+    m = _LABELS_LINE.search(text)
+    if not m:
+        return text, {}
+    labels = {}
+    for part in re.split(r"[;；]", m.group(1)):
+        k, sep, v = part.partition("=")
+        k, v = k.strip().strip("`'\""), v.strip().strip("`'\"")
+        if sep and re.fullmatch(r"\w+", k) and 0 < len(v) <= 30 and "{" not in v:
+            labels[k] = v
+    return text[: m.start()] + text[m.end():], labels
 
 
 def split_answer_template(text: str) -> tuple[str, str | None]:
@@ -52,8 +72,14 @@ _CONTEXT_CODE_KO = {  # 컬럼 이름에 들어 있는 말 → 그 컬럼에서�
 def format_value(v, column: str | None = None) -> str:
     if v is None:
         return "없음"
-    if isinstance(v, float) and v.is_integer():
-        return str(int(v))
+    if isinstance(v, float):
+        if v.is_integer():
+            return str(int(v))
+        # 평점 등 소수는 넷째 자리에서 반올림해 셋째 자리까지(3.84615… → 3.846, 3.8 → 3.8).
+        # round() 는 이진 소수 오차로 3.8885 → 3.888 처럼 내려갈 수 있어 Decimal 로 사사오입한다.
+        d = Decimal(repr(v)).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+        s = format(d, "f").rstrip("0").rstrip(".")
+        return "0" if s in ("-0", "") else s
     if isinstance(v, str):
         if v in _CODE_KO:
             return _CODE_KO[v]
@@ -132,16 +158,48 @@ _WORD_KO = {
     "assignment": "과제", "attendance": "출석", "general": "교양", "major": "전공", "distribution": "배분이수",
     "difference": "차이", "diff": "차이", "reduction": "감소", "overlap": "겹침", "cohort": "학번",
     "satisfied": "충족 여부", "meets": "충족", "both": "모두", "is": "", "has": "", "the": "",
+    # 생성된 SQL 별칭에서 자주 나오지만 빠져 있던 단어
+    "pct": "비율(%)", "percent": "비율(%)", "first": "첫째", "second": "둘째", "third": "셋째",
+    "contribution": "기여", "requirement": "요건", "requirements": "요건", "type": "유형", "other": "기타",
+    "textbook": "교재", "textbooks": "교재", "reduced": "감축", "detail": "상세", "details": "상세",
+    "target": "대상", "note": "비고", "notes": "비고", "decrease": "감소", "decreased": "감소",
+    "increase": "증가", "english": "영어", "prerequisite": "선수과목", "prerequisites": "선수과목",
+    "industry": "산업체", "source": "출처", "base": "기본", "retaken": "재수강", "retake": "재수강",
+    "fulfilled": "충족", "met": "충족", "minimum": "최소", "maximum": "최대", "record": "기록",
+    "recorded": "기록", "syllabus": "강의계획서", "content": "내용", "contents": "내용",
+    "enrollment": "수강", "enrollments": "수강", "group": "그룹", "weekly": "주차별", "week": "주차",
+    "class": "수업", "condition": "조건", "isbn": "ISBN", "schedule": "시간표", "operation": "운영",
+    "author": "저자", "publisher": "출판사", "minus": "차감", "expected": "예상", "minute": "분",
+    "sequence": "순서", "method": "방법", "methods": "방법", "missing": "부족", "lacking": "부족",
+    "label": "구분", "dist": "배분이수", "pass": "통과", "fail": "미통과", "taken": "수강",
+    "need": "필요", "needed": "필요", "left": "남은", "current": "현재", "previous": "이전",
+    "language": "언어", "lecture": "강의", "lectures": "강의", "location": "장소", "building": "건물",
+    "weight": "비중", "evaluation": "평가", "project": "프로젝트", "quiz": "퀴즈", "presentation": "발표",
+    "participation": "참여", "description": "설명", "goal": "목표", "objective": "목표", "of": "", "and": "·",
+    "in": "", "progress": "수강 중", "ongoing": "수강 중", "planned": "이수 예정", "after": "이후",
 }
 
 
-def column_label(col: str) -> str | None:
-    """'per_area_min_credits' → '영역 당 최소 학점'. 모르는 단어가 있으면 None(이름을 숨긴다)."""
+def column_label(col: str, partial: bool = False) -> str | None:
+    """'per_area_min_credits' → '영역당 최소 학점'.
+    partial=False(답변 문장): 모르는 단어가 하나라도 있으면 None — 문장에 영어 이름이 새지 않게 숨긴다.
+    partial=True(표 머리글): 아는 단어만 바꾸고 숫자(2026)·과목 코드(CSE406)·모르는 단어는 그대로 둔다.
+    아는 단어가 하나도 없으면 None(→ 표에서는 원래 열 이름을 보여 준다)."""
     words = [w for w in re.split(r"[_\s]+", col.strip().lower().replace("per_area", "perarea")) if w]
-    if not words or any(w not in _WORD_KO for w in words):
+    if not words or not any(w in _WORD_KO for w in words):
         return None
-    label = " ".join(_WORD_KO[w] for w in words if _WORD_KO[w])
-    return label or None
+    if not partial and any(w not in _WORD_KO for w in words):
+        return None
+    out = []
+    for w in words:
+        if w in _WORD_KO:
+            if _WORD_KO[w]:
+                out.append(_WORD_KO[w])
+        elif re.fullmatch(r"[a-z]{2,6}\d+[a-z]?\d*", w):
+            out.append(w.upper())  # 과목 코드
+        else:
+            out.append(w)  # 숫자·모르는 단어는 그대로
+    return " ".join(out) or None
 
 
 def _labeled(col: str, v) -> str:

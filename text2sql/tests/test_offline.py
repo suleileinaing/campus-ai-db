@@ -13,7 +13,7 @@ from text2sql.answer_judge import find_leaks, judge_answer, parse_scores, run_an
 from text2sql.sql_judge import backfill_reference_sql, judge_sql, parse_sql_verdict, relevant_schema, run_sql_judge
 from text2sql.sql_judge import build_messages as build_sql_messages, constant_notes, is_pass as is_sql_pass
 from text2sql.compare import compare_results, gold_is_ordered
-from text2sql.config import PROJECT_DIR, TEXT2SQL_DIR
+from text2sql.config import DATABASE_PATH, PROJECT_DIR, TEXT2SQL_DIR
 from text2sql.evaluate import evaluate
 from text2sql.executor import SQLExecutor, extract_sql
 from text2sql.gold_loader import load_gold
@@ -516,6 +516,22 @@ class TestAnswer(unittest.TestCase):
         self.assertEqual(out, "결과 1건이에요.\n- 필요 학점: 9 / 영역당 최소 학점: 3 / 3 / 학점: 3")
         self.assertEqual(find_leaks(out), [])
 
+    def test_labels_line_for_table_headers(self):
+        """모델이 적은 LABELS 줄은 떼어 내서 표 머리글에 쓰고, SQL·답변 틀에는 섞이지 않는다."""
+        from text2sql.web.server import header_label
+        reply = ("```sql\nSELECT 'CSE' AS code, 3 AS total_credits\n```\n"
+                 "ANSWER: {code} 과목은 {total_credits}학점이에요.\n"
+                 "LABELS: code=과목 코드; total_credits=이수 학점; bad={x}")
+        prompt = PromptBuilder(use_fewshot=False, answer_template=True)
+        out = Text2SQL(ScriptedLLM([reply]), prompt, SQLExecutor()).ask("질문")
+        self.assertTrue(out.result.ok)
+        self.assertEqual(out.answer, "CSE 과목은 3학점이에요.")
+        self.assertEqual(out.labels, {"code": "과목 코드", "total_credits": "이수 학점"})
+        # AS 로 새로 붙인 total_credits 는 DB 의 '졸업 총학점'이 아니라 모델 이름을 쓴다
+        self.assertEqual(header_label("total_credits", out.labels, aliased=True), "이수 학점")
+        self.assertEqual(header_label("total_credits", {}, aliased=False), "졸업 총학점")
+        self.assertEqual(header_label("course_name", {}), "과목명")
+
     def test_long_list_truncated(self):
         out = render_answer("[[{n}]]", ["n"], [(i,) for i in range(25)])
         self.assertTrue(out.endswith("외 5건"))
@@ -540,3 +556,100 @@ class TestAnswer(unittest.TestCase):
         self.assertEqual(out.answer, "몇 분반인가요?")
         out = Text2SQL(ScriptedLLM(["REFUSE: 타인 정보"]), PromptBuilder(use_fewshot=False), SQLExecutor()).ask("질문")
         self.assertIn("처리할 수 없어요", out.answer)
+
+
+class TestPortalImport(unittest.TestCase):
+    """확장 프로그램이 보낸 포털 성적 → TEMP 테이블로 덮어 조회(DB 파일은 그대로)."""
+
+    def _offerings(self):
+        import sqlite3
+        conn = sqlite3.connect(f"file:{DATABASE_PATH}?mode=ro", uri=True)
+        rows = conn.execute("SELECT year, semester, course_code || section FROM course_offerings "
+                            "WHERE semester IN ('1','2') AND section GLOB '[0-9][0-9]' LIMIT 2").fetchall()
+        conn.close()
+        return rows
+
+    def test_import_merges_into_previous_session(self):
+        """전체 성적을 보낸 뒤 이번 학기 과목을 merge_token 과 함께 보내면 한 세션에 둘 다 남는다."""
+        import threading
+        from text2sql.web.server import App
+        app = App.__new__(App)  # LLM 없이 세션 부분만 쓴다
+        app.sessions, app.lock, app.session_sec = {}, threading.Lock(), 1800
+        (y1, s1, c1), _ = self._offerings()
+        student = {"student_id": "2023000001", "department": "소프트웨어융합학과"}
+        grade = {"term": f"{y1}/{s1}학기", "code": c1, "category_code": "04", "grade": "A0"}
+        cur = {"term": "", "code": "CSE406-07", "category_name": "전공필수", "current": True}
+        first = app.import_portal({"student": student, "records": [grade]})
+        self.assertFalse(first["merged"])
+        second = app.import_portal({"student": student, "records": [cur], "merge_token": first["token"]})
+        self.assertTrue(second["merged"])
+        self.assertEqual(second["token"], first["token"])
+        self.assertEqual((second["imported"], second["current"]), (2, 1))
+        # 같은 종류(이번 학기)를 다시 보내면 그 종류만 바뀌고 성적은 남는다
+        third = app.import_portal({"student": student, "records": [cur], "merge_token": first["token"]})
+        self.assertEqual((third["imported"], third["current"]), (2, 1))
+        # 다른 학생이 남의 토큰을 넣으면 합치지 않고 새 세션
+        other = app.import_portal({"student": {"student_id": "2023000002"}, "records": [cur], "merge_token": first["token"]})
+        self.assertFalse(other["merged"])
+        self.assertNotEqual(other["token"], first["token"])
+
+    def test_build_overlay_and_query(self):
+        from text2sql.web.portal_import import build_overlay
+        (y1, s1, c1), (y2, s2, c2) = self._offerings()
+        recs = [{"term": f"{y1}/{s1}학기", "code": c1, "category_code": "04", "grade": "B+", "discard": "재수강성적취득"},
+                {"term": f"{y2}/{s2}학기", "code": c2, "category_code": "04", "grade": "A0"},
+                {"term": "2026/2학기", "code": "CSE40607", "category_code": "04", "grade": ""},  # 수강 중 → 건너뜀
+                {"term": "2024/1학기", "code": "ZZZ99999", "category_code": "04", "grade": "A0"}]  # DB 에 없음
+        sid, _, ov, rep = build_overlay({"student": {"student_id": "2023000001", "department": "컴퓨터공학부"},
+                                         "records": recs}, DATABASE_PATH)
+        self.assertEqual((sid, rep["imported"], rep["skipped"], rep["missing_count"]), (2023000001, 2, 1, 1))
+        self.assertEqual([r["status"] for r in ov["enrollments"]], ["재수강전", "완료"])
+        ex = SQLExecutor()
+        res = ex.run("SELECT COUNT(*) FROM enrollments WHERE student_id = 2023000001 AND status = '완료'",
+                     student_id=2023000001, overlay=ov)
+        self.assertTrue(res.ok, res.error)
+        self.assertEqual(res.rows[0][0], 1)
+        # 다른 학번은 여전히 막힌다
+        self.assertEqual(ex.run("SELECT * FROM enrollments WHERE student_id = 202210001",
+                                student_id=2023000001, overlay=ov).error_kind, "guard")
+
+    def test_bad_student_id(self):
+        from text2sql.web.portal_import import ImportError_, build_overlay
+        with self.assertRaises(ImportError_):
+            build_overlay({"student": {"student_id": "abc"}, "records": [{"term": "2024/1학기", "code": "X"}]},
+                          DATABASE_PATH)
+
+    def test_major_and_current_courses(self):
+        from text2sql.web.portal_import import build_overlay
+        import sqlite3
+        conn = sqlite3.connect(f"file:{DATABASE_PATH}?mode=ro", uri=True)
+        y, s, code = conn.execute("SELECT year, semester, course_code || section FROM course_offerings "
+                                  "WHERE year = 2026 AND semester = '2' AND section GLOB '[0-9][0-9]' LIMIT 1").fetchone()
+        major_id = conn.execute("SELECT department_id FROM departments WHERE name = '컴퓨터공학과'").fetchone()[0]
+        conn.close()
+        _, _, ov, rep = build_overlay({"student": {"student_id": "2023000001", "department": "소프트웨어융합대학 컴퓨터공학부",
+                                                   "major": "컴퓨터공학과"},
+                                       "records": [{"term": f"{y}/{s}학기", "code": code, "current": True}]}, DATABASE_PATH)
+        self.assertEqual(ov["students"][0]["department_id"], major_id)  # 학부보다 학과를 먼저
+        self.assertEqual((rep["imported"], rep["current"]), (1, 1))
+        self.assertEqual(ov["enrollments"][0]["status"], "수강중")
+
+    def test_course_registration_page_records(self):
+        """수강신청 내역 화면: 'CSE406-07' 하이픈 코드, 이수구분 이름, 수강철회, 학기 생략 → 현재 학기."""
+        from text2sql.config import CURRENT_TERM
+        from text2sql.web.portal_import import build_overlay
+        import sqlite3
+        y, s = CURRENT_TERM.split("-")
+        conn = sqlite3.connect(f"file:{DATABASE_PATH}?mode=ro", uri=True)
+        (c1, s1), (c2, s2) = conn.execute(
+            "SELECT course_code, section FROM course_offerings WHERE year = ? AND semester = ? "
+            "AND section GLOB 'G[0-9][0-9]' LIMIT 2", (int(y), s)).fetchall()
+        cat = dict(conn.execute("SELECT category_name, category_id FROM course_categories").fetchall())
+        conn.close()
+        recs = [{"code": f"{c1}-{s1}", "category_name": "배분이수교과", "withdrawn": "N", "current": True},
+                {"code": f"{c2}-{s2}", "category_name": "중핵교과", "withdrawn": "Y", "current": True}]
+        _, _, ov, rep = build_overlay({"student": {"student_id": "2023000001", "major": "인공지능학과"},
+                                       "records": recs}, DATABASE_PATH)
+        self.assertEqual((rep["imported"], rep["current"], rep["skipped"]), (1, 1, 1))
+        row = ov["enrollments"][0]
+        self.assertEqual((row["course_code"], row["category_id"], row["status"]), (c1, cat["배분이수"], "수강중"))

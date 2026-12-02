@@ -150,6 +150,13 @@ def build_domain_rules(db_path: Path = DATABASE_PATH, current_term: str = CURREN
         if "is_retake" in enr:
             line += " is_retake = 1 은 '이번 수강이 재수강'이라는 뜻이다. '재수강한 과목'은 is_retake = 1 로 찾는다."
         rules.append(line)
+        # 포털에서 이번 학기 과목을 가져오면 status = '수강중' 행이 생긴다(성적 미확정, DB 원본에는 없음)
+        rules.append(
+            "- enrollments.status = '수강중' 은 이번 학기에 듣고 있어 성적이 아직 없는 과목이다. "
+            "'지금까지 이수한/취득한 학점'에는 넣지 않는다. 하지만 '졸업까지 남은 학점', '다음 학기에 졸업하려면', "
+            "'이번 학기까지 들으면' 처럼 앞으로를 묻는 질문에서는 '수강중' 학점도 이수 예정으로 보고 빼서 계산한다. "
+            "이때 완료 학점과 수강중 학점을 각각 따로 SELECT 해서 함께 보여 준다(예: completed_credits, "
+            "in_progress_credits, remaining_credits).")
     if "credits" in cols.get("course_offerings", set()):
         rules.append("- 학점은 course_offerings.credits(해당 개설강좌 기준) 또는 courses.credits 에 있다. "
                      "수강 기록 학점 합산은 enrollments → course_offerings(offering_id) 의 credits 를 쓴다.")
@@ -191,12 +198,14 @@ MULTITURN_RULES = f"""\
 
 ANSWER_RULES = f"""\
 답변 틀:
-- SQL 코드블록 다음 줄에 사용자에게 보여 줄 한국어 답변 틀을 '{ANSWER_TOKEN}: ...' 한 줄로 출력한다. (위 출력 형식의 '설명 금지'에서 이 한 줄만 예외)
+- SQL 코드블록 다음 줄에 사용자에게 보여 줄 한국어 답변 틀을 '{ANSWER_TOKEN}: ...' 한 줄로 출력한다. (위 출력 형식의 '설명 금지'에서 이 줄과 아래 LABELS 줄만 예외)
 - 조회 결과는 너에게 보이지 않는다. 값을 짐작해 쓰지 말고, SELECT 한 컬럼 이름을 {{컬럼}} 자리로 넣는다.
 - 여러 행을 나열할 부분은 [[ ]] 로 감싼다. 행 수는 {{count}} 로 쓴다.
   예: {ANSWER_TOKEN}: 담당 교수님은 {{professor_name}} 교수님이에요.
   예: {ANSWER_TOKEN}: 같은 학기에 맡은 다른 과목은 [[{{course_code}}-{{section}}]]로 {{count}}개예요.
 - 존댓말로 한두 문장만 쓴다.
+- 그다음 줄에 SELECT 한 열 이름의 한국어 뜻을 'LABELS: 열=뜻; 열=뜻' 한 줄로 출력한다. 표 머리글로 쓰니 짧게(10자 안팎) 쓴다.
+  예: LABELS: course_code=과목 코드; total_credits=총 이수 학점; remaining=남은 학점
 """
 
 

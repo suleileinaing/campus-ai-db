@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 
-from .answer import render_answer, split_answer_template
+from .answer import render_answer, split_answer_template, split_labels
 from .chatkhu_client import LLMClient
 from .executor import ExecutionResult, SQLExecutor, extract_sql
 import re
@@ -36,6 +36,7 @@ class Text2SQLOutput:
     sources: list[str] = field(default_factory=list)  # 본문 검색 답변의 근거 과목(과목코드-분반)
     extra_tokens: int = 0  # 본문 검색 답변 생성에 쓴 토큰
     snippets: dict[str, list[str]] = field(default_factory=dict)  # 근거 과목별 강의계획서 발췌(공개 정보, 화면 강조용)
+    labels: dict[str, str] = field(default_factory=dict)  # 모델이 붙인 열 이름의 한국어 뜻(LABELS 줄, 표 머리글용)
 
     @property
     def first_try_ok(self) -> bool:
@@ -66,7 +67,8 @@ class Text2SQL:
         self.retriever = retriever  # syllabus_rag.SyllabusRetriever (없으면 본문 검색 질문에 안내만)
         self._system = prompt.system_prompt()
 
-    def ask(self, question: str, student_id: int | None = None, history: list[dict] | None = None) -> Text2SQLOutput:
+    def ask(self, question: str, student_id: int | None = None, history: list[dict] | None = None,
+            overlay: dict | None = None) -> Text2SQLOutput:
         """history: 앞선 턴의 user/assistant 메시지(다중턴). 결과 행은 넣지 않는다."""
         messages = [
             {"role": "system", "content": self._system},
@@ -80,6 +82,8 @@ class Text2SQL:
             resp = self.llm.complete(messages)
             body, tmpl = split_answer_template(resp.text)
             template = tmpl or template  # 수정 응답에 틀이 없으면 앞 시도의 틀을 쓴다
+            body, labels = split_labels(body)
+            out.labels = labels or out.labels
             refused = re.search(rf"^\s*{REFUSE_TOKEN}\s*:?(.*)$", body, flags=re.M)
             clarify = None if refused else re.search(rf"^\s*{CLARIFY_TOKEN}\s*:?(.*)$", body, flags=re.M)
             search = None if refused or clarify else re.search(
@@ -95,7 +99,7 @@ class Text2SQL:
             elif sql is None:
                 result = ExecutionResult(ok=False, error="응답에서 SQL 을 찾지 못했습니다.", error_kind="no_sql")
             else:
-                result = self.executor.run(sql, student_id=student_id)
+                result = self.executor.run(sql, student_id=student_id, overlay=overlay)
 
             out.attempts.append(Attempt(
                 raw_response=resp.text, sql=sql, ok=result.ok, error=result.error,

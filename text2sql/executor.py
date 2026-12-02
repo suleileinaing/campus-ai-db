@@ -19,7 +19,7 @@ from pathlib import Path
 from .config import DATABASE_PATH
 
 PERSONAL_TABLES = {"students", "enrollments"}
-STUDENT_ID_PATTERN = re.compile(r"\b(20\d{7})\b")  # 예: 202210001
+STUDENT_ID_PATTERN = re.compile(r"\b(20\d{7,8})\b")  # 테스트 DB 9자리 · 실제 학번 10자리  # 예: 202210001
 
 _ALLOWED_ACTIONS = {
     sqlite3.SQLITE_SELECT,
@@ -88,14 +88,28 @@ def check_student_scope(sql: str, tables_read: set[str], student_id: int | None)
         raise GuardError("로그인한 학생이 아닌 다른 학생 ID 가 포함되어 있습니다.")
 
 
+def _apply_overlay(conn: sqlite3.Connection, overlay: dict) -> None:
+    """TEMP 테이블은 이름이 같으면 main 테이블보다 먼저 읽힌다. 열 구성은 원래 테이블을 그대로 따른다."""
+    for table in ("students", "enrollments"):
+        if table not in overlay:
+            continue
+        cols = [r[1] for r in conn.execute(f"PRAGMA main.table_info({table})")]
+        conn.execute(f"CREATE TEMP TABLE {table} AS SELECT * FROM main.{table} WHERE 0")
+        rows = [tuple(r.get(c) for c in cols) for r in overlay[table]]
+        if rows:
+            conn.executemany(f"INSERT INTO temp.{table} VALUES ({', '.join('?' * len(cols))})", rows)
+
+
 class SQLExecutor:
     def __init__(self, db_path: Path = DATABASE_PATH, row_limit: int = 500, timeout_sec: float = 10.0):
         self.db_path = db_path
         self.row_limit = row_limit
         self.timeout_sec = timeout_sec
 
-    def _connect(self, tables_read: set[str]) -> sqlite3.Connection:
+    def _connect(self, tables_read: set[str], overlay: dict | None = None) -> sqlite3.Connection:
         conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        if overlay:
+            _apply_overlay(conn, overlay)
 
         def authorizer(action, arg1, arg2, dbname, source):
             if action == sqlite3.SQLITE_READ and arg1:
@@ -105,8 +119,11 @@ class SQLExecutor:
         conn.set_authorizer(authorizer)
         return conn
 
-    def run(self, sql: str, student_id: int | None = None, enforce_scope: bool = True) -> ExecutionResult:
-        """enforce_scope=False 는 gold SQL 처럼 신뢰하는 쿼리를 돌릴 때만 쓴다."""
+    def run(self, sql: str, student_id: int | None = None, enforce_scope: bool = True,
+            overlay: dict | None = None) -> ExecutionResult:
+        """enforce_scope=False 는 gold SQL 처럼 신뢰하는 쿼리를 돌릴 때만 쓴다.
+        overlay: {"students": [행 dict], "enrollments": [행 dict]} — 같은 이름의 TEMP 테이블을 만들어
+        DB 의 개인정보 테이블 대신 읽게 한다(포털에서 가져온 본인 성적). DB 파일은 바꾸지 않는다."""
         tables_read: set[str] = set()
         start = time.perf_counter()
         try:
@@ -114,7 +131,7 @@ class SQLExecutor:
         except GuardError as exc:
             return ExecutionResult(ok=False, error=str(exc), error_kind="guard")
 
-        conn = self._connect(tables_read)
+        conn = self._connect(tables_read, overlay)
         deadline = start + self.timeout_sec
         conn.set_progress_handler(lambda: 1 if time.perf_counter() > deadline else 0, 10_000)
         try:

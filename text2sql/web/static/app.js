@@ -3,6 +3,7 @@
 const $ = (id) => document.getElementById(id);
 const TIMEOUT_MS = 90000;
 const A = "assets/";
+const PORTAL_URL = "https://portal.khu.ac.kr/index.do"; // 본인 정보는 포털 성적을 가져와야 볼 수 있다
 const ico = (file, w) => `<span class="ico" style="--src:url(${A}${file})" data-w="${w}"></span>`;
 const img = (file, w, h = w) => `<img src="${A}${file}" alt="" width="${w}" height="${h}">`;
 
@@ -39,9 +40,13 @@ async function api(path, body, signal) {
 }
 
 /* ---------- 화면 전환: 01 랜딩 ↔ 채팅 ---------- */
+// 처음 들어오면 랜딩, 한 번 채팅에 들어간 뒤에는 F5(새로고침)해도 채팅 화면에 머문다.
+// sessionStorage 는 같은 탭에서만 유지되고 탭을 닫으면 지워진다 → 새로 들어오면 다시 랜딩.
+const ENTERED_KEY = "kuong-entered";
 function showApp() {
   $("landing").hidden = true;
   $("app").hidden = false;
+  try { sessionStorage.setItem(ENTERED_KEY, "1"); } catch (_) {}
   if (!state.active) newConversation();
   syncSend();
   $("input").focus();
@@ -75,13 +80,13 @@ function renderAccount() {
   const box = $("account");
   if (state.token) {
     box.innerHTML = `<div class="profile">나</div>
-      <div class="acct-info"><b>${esc(state.studentId)}</b><span>${esc(state.college || state.name)}</span></div>
+      <div class="acct-info"><b>${esc(state.studentId)}</b><span>${esc(state.portal ? "포털 성적 연동" : (state.college || state.name))}</span></div>
       <button class="acct-action" id="logoutBtn">로그아웃</button>`;
     $("logoutBtn").onclick = logout;
   } else {
     box.innerHTML = `<div class="profile">나</div>
-      <div class="acct-info"><b>로그인 필요</b><span>${state.expired ? "세션이 만료됐어요" : "본인 정보는 로그인 후"}</span></div>
-      <button class="acct-action strong" data-open-login>로그인</button>`;
+      <div class="acct-info"><b>로그인 필요</b><span>${state.expired ? "연동이 끊겼어요" : "포털 연동 필요"}</span></div>
+      <a class="acct-action strong" href="${PORTAL_URL}" target="_blank" rel="noopener">포털 연동</a>`;
   }
 }
 
@@ -110,7 +115,6 @@ $("loginForm").addEventListener("submit", async (e) => {
     document.querySelectorAll(".expired-banner").forEach((b) => b.remove());
     $("input").placeholder = "궁금한 학사 정보를 물어보세요";
     renderAccount();
-    if ($("landing").hidden === false) showApp();
   } catch (err) {
     $("loginError").textContent = err.message || "로그인하지 못했어요.";
     $("loginError").hidden = false;
@@ -121,23 +125,25 @@ $("loginForm").addEventListener("submit", async (e) => {
 
 async function logout() {
   try { await api("/api/logout", {}); } catch (_) {}
-  Object.assign(state, { token: null, name: null, studentId: null, college: "", expired: false });
+  Object.assign(state, { token: null, name: null, studentId: null, college: "", expired: false, portal: false });
+  saveToken(null);
   erasePersonal();
   renderAccount();
 }
 
 /** 08-1: 세션 만료 → 개인 답변을 지우고 위쪽 배너로 재로그인 안내 */
 function onExpired() {
-  Object.assign(state, { token: null, name: null, studentId: null, college: "", expired: true });
+  Object.assign(state, { token: null, name: null, studentId: null, college: "", expired: true, portal: false });
+  saveToken(null);
   erasePersonal();
   renderAccount();
   const msgs = cur().box;
   if (!msgs.querySelector(".expired-banner")) {
     msgs.prepend(el(`<div class="expired-banner">${img("icon-clock-18.svg", 18)}
-      <span>로그인 시간이 만료됐어요. 다시 로그인해 주세요</span>
-      <button class="btn-solid" data-open-login>다시 로그인</button></div>`));
+      <span>연동 시간이 만료됐어요. 포털에서 성적을 다시 가져와 주세요</span>
+      <a class="btn-solid" href="${PORTAL_URL}" target="_blank" rel="noopener">포털에서 다시 가져오기</a></div>`));
   }
-  $("input").placeholder = "다시 로그인하면 이어서 물어볼 수 있어요";
+  $("input").placeholder = "성적을 다시 가져오면 이어서 물어볼 수 있어요";
 }
 
 /** 개인 정보가 담긴 답변을 모든 대화에서 지운다. 서버의 대화 기록도 지운다. */
@@ -385,7 +391,10 @@ function renderAnswer(d, q) {
     rows.push(`<div class="row"><button class="chip" data-ask="내 성적 보여줘">내 성적 보기</button>
       <button class="chip" data-ask="내가 지금까지 이수한 학점은?">내 이수 학점</button></div>`);
   } else if (d.kind === "login_required") {
-    rows.push(`<div class="row"><button class="btn-outline" data-open-login>로그인</button></div>`);
+    // 본인 정보는 포털 성적을 가져와야 답할 수 있다 → 포털로 안내(쿠옹이 확장 프로그램이 거기서 성적을 읽어 온다)
+    rows.push(`<div class="row"><a class="btn-primary" href="${PORTAL_URL}" target="_blank" rel="noopener">
+      ${ico("icon-external.svg", 14)}경희대 포털에서 내 성적 가져오기</a></div>`);
+    rows.push(`<div class="status">포털에 로그인한 뒤 쿠옹이 확장 프로그램 버튼을 누르면, 내 성적으로 다시 답해 드려요.</div>`);
   }
 
   // 07 출처 · 원문 열기
@@ -550,7 +559,59 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") { closeDrawer(); closeLogin(); }
 });
 
+/* ---------- 확장 프로그램이 넘긴 포털 성적 세션 ---------- */
+// 포털 연동 토큰은 같은 탭의 sessionStorage 에 둔다 → F5 해도 연동이 유지되고, 탭을 닫으면 사라진다.
+const TOKEN_KEY = "kuong-token";
+const saveToken = (t) => { try { t ? sessionStorage.setItem(TOKEN_KEY, t) : sessionStorage.removeItem(TOKEN_KEY); } catch (_) {} };
+
+/** 새로고침 뒤: 저장해 둔 토큰이 서버에서 아직 유효하면 연동 상태를 되살린다. */
+async function restoreSession() {
+  let t = null;
+  try { t = sessionStorage.getItem(TOKEN_KEY); } catch (_) {}
+  if (!t) return;
+  state.token = t;
+  try {
+    const me = await api("/api/me");
+    Object.assign(state, { name: me.name, studentId: me.student_id, college: me.college,
+                           portal: me.source === "portal", expired: false });
+  } catch (_) {
+    // 30분이 지났거나 서버가 다시 켜져서 세션이 없어진 경우
+    Object.assign(state, { token: null, expired: true });
+    saveToken(null);
+  }
+  renderAccount();
+}
+
+async function importFromHash() {
+  const m = location.hash.match(/^#import=([\w-]+)/);
+  if (!m) return false;
+  history.replaceState(null, "", location.pathname); // 토큰을 주소창·방문 기록에서 지운다
+  state.token = m[1];
+  try {
+    const me = await api("/api/me");
+    Object.assign(state, { name: me.name, studentId: me.student_id, college: me.college, portal: true, expired: false });
+    saveToken(m[1]);
+    renderAccount();
+    showApp();
+    $("welcome").hidden = true;
+    addBot(`<div class="bubble">포털에서 가져온 내 성적 ${me.imported}과목으로 답할게요.
+"내가 이수한 학점은?"처럼 물어보세요.</div>`, [
+      `<div class="status">${img("icon-lock.svg", 13)}가져온 성적은 이 세션에만 있고, AI 모델에는 보내지 않아요</div>`,
+    ]);
+  } catch (_) {
+    state.token = null;
+    saveToken(null);
+    renderAccount();
+  }
+  return true;
+}
+
 /* ---------- 시작 ---------- */
 renderAccount();
-if (location.hash === "#chat") showApp();
+const entered = (() => { try { return sessionStorage.getItem(ENTERED_KEY) === "1"; } catch (_) { return false; } })();
+importFromHash().then(async (done) => {
+  if (done) return;
+  await restoreSession();
+  if (entered || location.hash === "#chat") showApp();
+});
 syncSend();

@@ -21,6 +21,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -34,6 +35,8 @@ from urllib.parse import parse_qs, urlparse
 from ..answer import column_label, format_value
 from ..config import CURRENT_TERM, DATABASE_PATH, Settings
 from ..executor import PERSONAL_TABLES, SQLExecutor
+from .portal_import import ImportError_, build_overlay
+from ..column_labels import DB_COLUMN_KO, GENERIC
 from ..pipeline import Text2SQL
 from ..prompt import PromptBuilder
 
@@ -41,6 +44,24 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 SESSION_SEC = 30 * 60
 MAX_HISTORY_TURNS = 6  # 앞 대화는 최근 6턴만 기억
 MAX_TABLE_ROWS = 50
+def header_label(col: str, labels: dict[str, str], aliased: bool = False) -> str:
+    """표 머리글: DB 열 대응표 → 모델의 LABELS → 단어 사전 → 원래 이름.
+    - SQL 에서 'AS 이름' 으로 새로 붙인 열(aliased)은 DB 열과 이름이 같아도 뜻이 다를 수 있어
+      (예: SUM(credits) AS total_credits ≠ 졸업요건의 total_credits) 모델의 LABELS 를 먼저 쓴다.
+    - name·code 처럼 표마다 뜻이 다른 열도 모델이 준 구체적인 이름(예: '교수 이름')을 먼저 쓴다."""
+    if not col.isascii():
+        return col  # 이미 한글 별칭
+    key = col.lower()
+    model = labels.get(col) or labels.get(key)
+    if key in DB_COLUMN_KO and not ((aliased or key in GENERIC) and model):
+        return DB_COLUMN_KO[key] if not aliased else (column_label(col, partial=True) or DB_COLUMN_KO[key])
+    return model or column_label(col, partial=True) or col
+
+
+# 비로그인 상태에서 모델이 학번을 되묻는 답(→ 로그인 안내로 바꾼다)
+ASKS_STUDENT_ID = re.compile(r"학번|학생\s*(ID|아이디|번호)|student_id|로그인", re.I)
+# 남의 정보를 묻는 질문(이건 로그인 안내가 아니라 차단을 유지한다)
+ABOUT_OTHERS = re.compile(r"\d{6,}|다른\s*(학생|사람|친구)|타인|남의|전체\s*학생|모든\s*학생|학생들|친구|or\s+1\s*=\s*1", re.I)
 # 공개 배포 시 크레딧 보호: 하루(서버 시간 기준) 질문 수 한도. 0 이면 제한 없음.
 DAILY_LIMIT = int(os.environ.get("WEB_DAILY_LIMIT", "300"))   # 전체 합계
 IP_DAILY_LIMIT = int(os.environ.get("WEB_IP_DAILY_LIMIT", "40"))  # 접속 주소(IP) 하나당
@@ -109,6 +130,56 @@ class App:
             self.sessions[token] = {"student_id": sid, "name": row[0], "expires": time.time() + self.session_sec}
         return {"token": token, "name": row[0], "college": row[1], "student_id": sid, "expires_in": self.session_sec}
 
+    def import_portal(self, payload: dict) -> dict:
+        """확장 프로그램이 포털 성적 화면에서 읽어 온 본인 성적으로 세션을 만든다(로그인 대신).
+        merge_token 이 아직 유효한 같은 학생의 포털 세션이면 그 세션에 합친다: 전체 성적을 먼저 보내고
+        나중에 이번 학기 과목을 보내도(또는 반대) 둘 다 남는다. 같은 종류를 다시 보내면 그 종류만 바꾼다."""
+        records = payload.get("records") if isinstance(payload.get("records"), list) else []
+        merge_token = str(payload.get("merge_token") or "")
+        prev = None
+        if merge_token:
+            with self.lock:
+                s = self.sessions.get(merge_token)
+                if s and s["expires"] > time.time() and s.get("source") == "portal":
+                    prev = s
+        sid_text = re.sub(r"\D", "", str((payload.get("student") or {}).get("student_id", "")))
+        if prev and str(prev["student_id"]) == sid_text:
+            new_kinds = {bool(r.get("current")) for r in records if isinstance(r, dict)}
+            kept = [r for r in prev.get("records", []) if bool(r.get("current")) not in new_kinds]
+            payload = {**payload, "records": kept + records}
+        else:
+            prev = None
+        try:
+            sid, name, overlay, report = build_overlay(payload, DATABASE_PATH)
+        except ImportError_ as e:
+            raise ApiError(400, str(e))
+        conn = sqlite3.connect(f"file:{DATABASE_PATH}?mode=ro", uri=True)
+        try:
+            dept_id = overlay["students"][0]["department_id"]
+            row = conn.execute("SELECT COALESCE(college, name, '') FROM departments WHERE department_id = ?",
+                               (dept_id,)).fetchone() if dept_id else None
+        finally:
+            conn.close()
+        info = {"student_id": sid, "name": name, "college": row[0] if row else "", "overlay": overlay,
+                "source": "portal", "records": payload["records"], "expires": time.time() + self.session_sec}
+        with self.lock:
+            if prev is not None:
+                token = merge_token
+                prev.update(info)  # 이미 열린 챗봇 탭도 같은 토큰이라 바로 합친 성적으로 답한다
+            else:
+                token = secrets.token_urlsafe(24)
+                self.sessions[token] = info
+        return {"token": token, "student_id": sid, "expires_in": self.session_sec,
+                "merged": prev is not None, **report}
+
+    def me(self, token: str | None) -> dict:
+        s = self.session(token)
+        if not s:
+            raise ApiError(401, "로그인이 필요해요.")
+        n = len(s.get("overlay", {}).get("enrollments", [])) if s.get("overlay") else None
+        return {"student_id": s["student_id"], "name": s.get("name", ""), "college": s.get("college", ""),
+                "source": s.get("source", "demo"), "imported": n}
+
     def session(self, token: str | None) -> dict | None:
         """토큰이 없으면 None(비로그인). 있는데 만료됐으면 ApiError(401, expired)."""
         if not token:
@@ -142,15 +213,15 @@ class App:
         self._take_quota(ip)
         with self.lock:
             history = list(self.histories.get(conv, []))
-        out = self.engine.ask(question, sid, history)
+        out = self.engine.ask(question, sid, history, overlay=s.get("overlay") if s else None)
         with self.lock:
             h = self.histories.setdefault(conv, [])
             h.append({"role": "user", "content": self.prompt.user_prompt(question, sid)})
             h.append({"role": "assistant", "content": out.attempts[-1].raw_response if out.attempts else ""})
             del h[:-MAX_HISTORY_TURNS * 2]
-        return self._response(out, sid)
+        return self._response(out, sid, question)
 
-    def _response(self, out, sid) -> dict:
+    def _response(self, out, sid, question: str = "") -> dict:
         res = out.result
         personal = bool(sid and res is not None and res.tables_read & PERSONAL_TABLES)
         kind = out.route  # sql / search / refused / clarify
@@ -161,15 +232,25 @@ class App:
             elif not res.rows:
                 kind = "empty"
             elif len(res.rows) > 1 or len(res.columns) > 2:
-                cols = [column_label(c) or (c if not c.isascii() else f"항목 {i + 1}")
+                labels = getattr(out, "labels", {}) or {}
+                aliased = {a.lower() for a in re.findall(r"AS\s+[\"`]?(\w+)", out.final_sql or "", re.I)}
+                cols = [header_label(c, labels, c.lower() in aliased) or f"항목 {i + 1}"
                         for i, c in enumerate(res.columns)]
                 rows = [[("미기재" if v is None else format_value(v, c)) for c, v in zip(res.columns, r)]
                         for r in res.rows[:MAX_TABLE_ROWS]]
                 table = {"columns": cols, "rows": rows, "total": len(res.rows)}
         if out.route == "refused" and res is not None and res.error_kind == "guard" and sid is None:
             kind = "login_required"
+        # 로그인 없이 본인 정보를 물으면 모델이 SQL 대신 "학번을 알려주세요"라고 되묻기도 한다.
+        # 학번을 입력받아 조회하면 남의 정보를 볼 수 있으므로, 되묻지 않고 포털 성적 가져오기로 안내한다.
+        if sid is None and out.route == "clarify" and ASKS_STUDENT_ID.search(out.answer or ""):
+            kind = "login_required"
+        # 로그인 없이 "내 성적" 같은 본인 질문을 하면 모델이 아예 거절(refused)하기도 한다.
+        # 다른 학생 정보를 달라는 질문(학번·'다른 학생' 등)은 그대로 막고, 그 밖의 거절만 포털 안내로 바꾼다.
+        if sid is None and out.route == "refused" and not ABOUT_OTHERS.search(question or ""):
+            kind = "login_required"
         if kind == "login_required":
-            answer = "본인 정보는 로그인한 뒤에 조회할 수 있어요."
+            answer = "본인 정보는 포털에서 내 성적을 가져온 뒤에 볼 수 있어요."
         elif kind == "not_found":
             answer = ("이 질문은 지금 가진 자료에서 확인하지 못했어요. "
                       "강좌·시간표, 강의계획서, 졸업요건, 내 수강 이력 범위에서 물어봐 주세요.")
@@ -263,6 +344,13 @@ def make_handler(app: App):
         def __init__(self, *a, **kw):
             super().__init__(*a, directory=str(STATIC_DIR), **kw)
 
+        def end_headers(self):
+            # 화면 파일(html·css·js)은 매번 바뀌었는지 확인하게 한다. 안 그러면 고친 뒤에도 브라우저가
+            # 예전 style.css 를 그대로 써서 수정이 안 보인다. 그림(assets)은 그대로 캐시해도 된다.
+            if not urlparse(self.path).path.startswith(("/api/", "/assets/")):
+                self.send_header("Cache-Control", "no-cache")
+            super().end_headers()
+
         def log_message(self, fmt, *args):  # 질문 내용은 남기지 않고 경로만
             print(f"[{self.log_date_time_string()}] {self.command} {urlparse(self.path).path} {args[1] if len(args) > 1 else ''}")
 
@@ -289,11 +377,11 @@ def make_handler(app: App):
 
         def _body(self) -> dict:
             n = int(self.headers.get("Content-Length") or 0)
-            if n > 20_000:
+            if n > 200_000:  # 포털 성적 가져오기는 수백 과목이 올 수 있다
                 raise ApiError(413, "요청이 너무 커요.")
             try:
                 return json.loads(self.rfile.read(n) or b"{}")
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 raise ApiError(400, "잘못된 요청이에요.")
 
         def _handle(self, fn) -> None:
@@ -316,6 +404,8 @@ def make_handler(app: App):
                 return self._handle(lambda: app.syllabus(q.get("code", [""])[0], q.get("section", [""])[0]))
             if u.path == "/api/conditions":
                 return self._handle(app.conditions)
+            if u.path == "/api/me":
+                return self._handle(lambda: app.me(self._token()))
             if u.path == "/api/status":
                 return self._handle(lambda: {"rag": app.use_rag, "term": CURRENT_TERM, "model": app.settings.model})
             if u.path.startswith("/api/"):
@@ -326,6 +416,7 @@ def make_handler(app: App):
             path = urlparse(self.path).path
             routes = {
                 "/api/login": lambda b: app.login(b.get("student_id"), b.get("password")),
+                "/api/import": lambda b: app.import_portal(b),
                 "/api/logout": lambda b: app.logout(self._token()),
                 "/api/chat": lambda b: app.chat(b.get("question", ""), b.get("conversation_id", ""), self._token(), self._ip()),
                 "/api/reset": lambda b: app.reset(b.get("conversation_id", "")),
